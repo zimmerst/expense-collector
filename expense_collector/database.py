@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import uuid
 from dataclasses import dataclass
@@ -514,6 +515,96 @@ class CollectorDatabase:
 
         append_children(None, 0)
         return ordered
+
+    def export_groups(self, path: str | Path) -> Path:
+        output_path = Path(path).expanduser().resolve()
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        groups = self.list_groups()
+        by_id = {int(group["id"]): str(group["name"]) for group in groups}
+        payload = {
+            "version": 1,
+            "groups": [
+                {
+                    "name": group["name"],
+                    "parent": by_id.get(group["parent_id"], ""),
+                    "sort_order": int(group["sort_order"]),
+                }
+                for group in groups
+            ],
+        }
+        temporary = output_path.with_suffix(output_path.suffix + ".tmp")
+        temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        temporary.replace(output_path)
+        return output_path
+
+    def import_groups(self, path: str | Path) -> int:
+        input_path = Path(path).expanduser().resolve()
+        try:
+            payload = json.loads(input_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Could not read group export {input_path}: {exc}") from exc
+        if not isinstance(payload, dict) or payload.get("version") != 1:
+            raise ValueError("Group export must be a version 1 JSON object")
+        entries = payload.get("groups")
+        if not isinstance(entries, list):
+            raise ValueError("Group export 'groups' must be a list")
+        normalized: list[tuple[str, str, int]] = []
+        seen: set[str] = set()
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise ValueError("Each exported group must be an object")
+            name = str(entry.get("name", "")).strip()
+            parent = str(entry.get("parent", "")).strip()
+            try:
+                sort_order = int(entry.get("sort_order", 0))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid sort order for group {name!r}") from exc
+            key = name.casefold()
+            if not name or key in seen:
+                raise ValueError(f"Invalid or duplicate group name {name!r}")
+            seen.add(key)
+            normalized.append((name, parent, sort_order))
+        known = set(seen)
+        for name, parent, _ in normalized:
+            if parent and parent.casefold() not in known:
+                raise ValueError(f"Unknown parent {parent!r} for group {name!r}")
+
+        with self.engine.begin() as connection:
+            by_name = {
+                str(row["name"]).casefold(): int(row["id"])
+                for row in connection.execute(select(self.expense_classes)).mappings()
+            }
+            timestamp = self._timestamp()
+            for name, _, sort_order in normalized:
+                key = name.casefold()
+                group_id = by_name.get(key)
+                if group_id is None:
+                    result = connection.execute(
+                        insert(self.expense_classes).values(
+                            name=name,
+                            parent_id=None,
+                            sort_order=sort_order,
+                            created_at=timestamp,
+                        )
+                    )
+                    by_name[key] = int(result.inserted_primary_key[0])
+                else:
+                    connection.execute(
+                        update(self.expense_classes)
+                        .where(self.expense_classes.c.id == group_id)
+                        .values(sort_order=sort_order)
+                    )
+            for name, parent, _ in normalized:
+                group_id = by_name[name.casefold()]
+                parent_id = by_name[parent.casefold()] if parent else None
+                if self._group_would_cycle(connection, group_id, parent_id):
+                    raise ValueError(f"Group hierarchy contains a cycle at {name!r}")
+                connection.execute(
+                    update(self.expense_classes)
+                    .where(self.expense_classes.c.id == group_id)
+                    .values(parent_id=parent_id)
+                )
+        return len(normalized)
 
     def save_group(
         self,

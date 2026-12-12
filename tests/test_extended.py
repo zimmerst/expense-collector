@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import curses
 import io
 import json
 import logging
@@ -27,6 +28,9 @@ from expense_collector.cli import (
     parse_import_spec,
     run_command,
     learn_command,
+    assign_group_interactively,
+    groups_export_command,
+    groups_import_command,
     path_completions,
     prompt_text,
     settings_screen,
@@ -305,6 +309,54 @@ class DatabaseTests(unittest.TestCase):
                     )
                 ).scalar_one_or_none()
             )
+
+    def test_group_hierarchy_json_round_trip_and_upsert(self) -> None:
+        self.database.save_group("Mat & Dryck")
+        self.database.save_group("Livsmedel", "Mat & Dryck", sort_order=2)
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "groups.json"
+            self.database.export_groups(path)
+            restored = CollectorDatabase(Path(temporary_directory) / "restored.db")
+            self.assertEqual(restored.import_groups(path), 2)
+            restored.save_group("livsmedel", sort_order=9)
+            self.assertEqual(restored.import_groups(path), 2)
+
+            self.assertEqual(
+                [(group["depth"], group["name"]) for group in restored.list_groups()],
+                [(0, "Mat & Dryck"), (1, "Livsmedel")],
+            )
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(payload["version"], 1)
+            self.assertIn("sort_order", payload["groups"][0])
+
+    def test_group_import_rejects_unknown_parent_and_cycle(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "groups.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "groups": [{"name": "Bil", "parent": "Missing", "sort_order": 0}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "Unknown parent"):
+                self.database.import_groups(path)
+            path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "groups": [
+                            {"name": "Bil", "parent": "Parkering", "sort_order": 0},
+                            {"name": "Parkering", "parent": "Bil", "sort_order": 0},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "cycle"):
+                self.database.import_groups(path)
 
     def test_group_deletion_detaches_existing_assignments(self) -> None:
         parent_id = self.database.save_group("Mat & Dryck")
@@ -696,6 +748,38 @@ class InitializationAndCliTests(unittest.TestCase):
         with self.assertRaises(argparse.ArgumentTypeError):
             parse_import_spec("VISA=")
 
+    def test_groups_commands_export_and_import_hierarchy(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source_db = root / "source.db"
+            target_db = root / "target.db"
+            export_path = root / "groups.json"
+            database = CollectorDatabase(source_db)
+            database.save_group("Resor")
+            database.save_group("Bil", "Resor")
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    groups_export_command(
+                        argparse.Namespace(
+                            config=root / "config.json",
+                            database=source_db,
+                            file=export_path,
+                        )
+                    ),
+                    0,
+                )
+                self.assertEqual(
+                    groups_import_command(
+                        argparse.Namespace(
+                            config=root / "config.json",
+                            database=target_db,
+                            file=export_path,
+                        )
+                    ),
+                    0,
+                )
+            self.assertEqual(CollectorDatabase(target_db).group_names(), ["Resor", "Bil"])
+
     def test_learn_command_trains_group_only_weights(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
@@ -787,6 +871,7 @@ class FakeScreen:
         self.prompts = list(prompts or [])
         self.height = 12
         self.width = 100
+        self.rendered: list[tuple[object, ...]] = []
 
     def getmaxyx(self) -> tuple[int, int]:
         return self.height, self.width
@@ -804,7 +889,7 @@ class FakeScreen:
         pass
 
     def addstr(self, *args: object) -> None:
-        pass
+        self.rendered.append(args)
 
     def refresh(self) -> None:
         pass
@@ -817,6 +902,84 @@ class FakeScreen:
 
 
 class ClassificationScreenTests(unittest.TestCase):
+    def test_group_assignment_reuses_case_insensitive_group_and_creates_child(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = CollectorDatabase(Path(temporary_directory) / "db")
+            database.save_group("Mat & Dryck")
+            database.save_group("Livsmedel", "Mat & Dryck")
+            model = LearningModel(groups=database.group_names())
+            screen = FakeScreen([], [b"livsmedel"])
+            with patch("expense_collector.cli.curses.echo"), patch(
+                "expense_collector.cli.curses.noecho"
+            ), patch("expense_collector.cli.curses.curs_set"):
+                self.assertEqual(
+                    assign_group_interactively(screen, database, model, ""),
+                    "Livsmedel",
+                )
+
+            screen = FakeScreen([], [b"Restaurang", b"yes", b"Mat & Dryck"])
+            with patch("expense_collector.cli.curses.echo"), patch(
+                "expense_collector.cli.curses.noecho"
+            ), patch("expense_collector.cli.curses.curs_set"):
+                self.assertEqual(
+                    assign_group_interactively(screen, database, model, ""),
+                    "Restaurang",
+                )
+            parent = next(group for group in database.list_groups() if group["name"] == "Mat & Dryck")
+            restaurant = next(group for group in database.list_groups() if group["name"] == "Restaurang")
+            self.assertEqual(restaurant["parent_id"], parent["id"])
+
+    def test_group_assignment_cancel_and_invalid_parent_are_safe(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = CollectorDatabase(Path(temporary_directory) / "db")
+            model = LearningModel()
+            screen = FakeScreen([], [b"Ny grupp", b"no"])
+            with patch("expense_collector.cli.curses.echo"), patch(
+                "expense_collector.cli.curses.noecho"
+            ), patch("expense_collector.cli.curses.curs_set"):
+                self.assertIsNone(assign_group_interactively(screen, database, model, ""))
+            self.assertEqual(database.group_names(), [])
+
+            screen = FakeScreen([], [b"Ny grupp", b"yes", b"Missing"])
+            with patch("expense_collector.cli.curses.echo"), patch(
+                "expense_collector.cli.curses.noecho"
+            ), patch("expense_collector.cli.curses.curs_set"):
+                with self.assertRaisesRegex(ValueError, "Unknown parent"):
+                    assign_group_interactively(screen, database, model, "")
+
+    def test_excluded_rows_are_dimmed_but_selected_row_stays_reversed(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = CollectorDatabase(Path(temporary_directory) / "db")
+            run_id = database.start_run()
+            transactions = [
+                Transaction(date(2025, 1, 2), "Included selected", Decimal("20"), "VISA"),
+                Transaction(date(2025, 1, 1), "Included normal", Decimal("10"), "VISA"),
+                Transaction(date(2025, 1, 3), "Excluded", Decimal("30"), "VISA", included=False),
+            ]
+            database.save_import(run_id, "VISA", "statement.csv", transactions)
+            screen = FakeScreen([ord("q")])
+            with patch("expense_collector.cli.curses.curs_set"):
+                classify_screen(
+                    screen,
+                    transactions,
+                    LearningModel(),
+                    database,
+                    run_id,
+                    CollectorConfig(),
+                    Path(temporary_directory) / "config.json",
+                )
+            attributes = {
+                description: next(
+                    item[3]
+                    for item in screen.rendered
+                    if len(item) == 4 and description in str(item[2])
+                )
+                for description in ("Included selected", "Included normal", "Excluded")
+            }
+            self.assertEqual(attributes["Included selected"], curses.A_REVERSE)
+            self.assertEqual(attributes["Included normal"], curses.A_NORMAL)
+            self.assertEqual(attributes["Excluded"], curses.A_DIM)
+
     def test_settings_delete_requires_confirmation_and_refreshes_groups(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             database = CollectorDatabase(Path(temporary_directory) / "db")
@@ -829,6 +992,17 @@ class ClassificationScreenTests(unittest.TestCase):
                 settings_screen(screen, database, model)
             self.assertEqual(database.group_names(), [])
             self.assertEqual(model.groups, [])
+
+    def test_prompt_handles_long_labels_and_narrow_terminals(self) -> None:
+        screen = FakeScreen([], [b"Bil"])
+        screen.width = 20
+        with patch("expense_collector.cli.curses.echo"), patch(
+            "expense_collector.cli.curses.noecho"
+        ), patch("expense_collector.cli.curses.curs_set"):
+            self.assertEqual(
+                curses_prompt(screen, "Group (" + ", ".join(["Kategori"] * 100) + ")", "Bil"),
+                "Bil",
+            )
 
     def test_prompt_enter_preserves_existing_value_but_blank_stays_blank(self) -> None:
         screen = FakeScreen([], [b"", b""])
@@ -908,6 +1082,25 @@ class ClassificationScreenTests(unittest.TestCase):
             self.assertFalse(transactions[0].manually_classified)
             self.assertTrue(transactions[0].included)
 
+    def test_transaction_filter_rejects_empty_owner_and_cardowner(self) -> None:
+        selected = Transaction(date(2025, 1, 1), "COOP", Decimal("10"), "VISA")
+        with self.assertRaisesRegex(ValueError, "selected transaction has no value"):
+            build_transaction_filter(selected, ["owner"])
+        with self.assertRaisesRegex(ValueError, "selected transaction has no value"):
+            build_transaction_filter(selected, ["cardowner"])
+        with self.assertRaisesRegex(ValueError, "selected transaction has no value"):
+            build_transaction_filter(selected, ["description", "owner"])
+        self.assertEqual(
+            apply_transaction_filter(
+                [selected],
+                {"owner": ""},
+                "contains",
+                False,
+            ),
+            [],
+        )
+        self.assertTrue(selected.included)
+
     def test_transaction_filter_bulk_include_and_exclude(self) -> None:
         transactions = [
             Transaction(date(2025, 1, 1), "COOP BONDEGATAN", Decimal("10"), "VISA", group="Mat"),
@@ -940,7 +1133,10 @@ class ClassificationScreenTests(unittest.TestCase):
                 Transaction(date(2025, 1, 2), "ICA", Decimal("20"), "VISA"),
             ]
             database.save_import(run_id, "VISA", "statement.csv", transactions)
-            screen = FakeScreen([ord("g"), ord("x"), ord("i"), ord("c"), ord("s"), ord("p"), ord("q")])
+            screen = FakeScreen(
+                [ord("g"), ord("x"), ord("i"), ord("c"), ord("s"), ord("p"), ord("q")],
+                [b"new group", b"yes", b"", b"new group"],
+            )
             with patch("expense_collector.cli.curses.curs_set"), patch(
                 "expense_collector.cli.curses.echo"
             ), patch("expense_collector.cli.curses.noecho"):

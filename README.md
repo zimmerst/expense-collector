@@ -80,11 +80,11 @@ Classification controls:
 
 - `Enter`: open the selected transaction detail view without changing its classification
 - `a`: apply persisted weights to every unreviewed transaction in the current run
-- `f`: create a filter from the selected row, choose fields and exact/contains matching, then bulk include or exclude all matches
+- `f`: create a filter from the selected row, choose comma-separated non-empty fields (`cardowner` aliases `owner`) and exact/contains matching, then bulk include or exclude all matches
 - `o`: sort the review list by date, description, amount, group, owner, or source, ascending or descending
 - `i`: include a transaction
 - `x`: exclude a transaction
-- `g`: assign a group/class
+- `g`: assign a group/class; unknown names prompt for confirmation and an optional parent group
 - `c`: edit the comment
 - `s`: toggle `split`
 - `p`: edit `Owner`

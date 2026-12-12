@@ -147,6 +147,22 @@ def path_completions(text: str, state: int) -> str | None:
     return matches[state] if state < len(matches) else None
 
 
+def groups_export_command(args: argparse.Namespace) -> int:
+    config = CollectorConfig.load(args.config)
+    database = CollectorDatabase(args.database or config.database.target)
+    path = database.export_groups(args.file)
+    print(f"Exported {len(database.list_groups())} groups to {path}")
+    return 0
+
+
+def groups_import_command(args: argparse.Namespace) -> int:
+    config = CollectorConfig.load(args.config)
+    database = CollectorDatabase(args.database or config.database.target)
+    count = database.import_groups(args.file)
+    print(f"Imported {count} groups into {database.display_target}")
+    return 0
+
+
 def prompt_text(label: str, default: str = "", complete_paths: bool = False) -> str:
     suffix = f" [{default}]" if default else ""
     previous_completer = readline.get_completer()
@@ -224,7 +240,7 @@ def settings_screen(
         screen.addstr(
             height - 2,
             0,
-            "up/down select | a add | e edit | d delete | g group prompt | q return"[: width - 1],
+            "up/down | a add | e edit | d delete | g select | x export | m import | q return"[: width - 1],
             curses.A_DIM,
         )
         screen.refresh()
@@ -281,6 +297,22 @@ def settings_screen(
                 selected = max(0, selected - 1)
                 message = f"Deleted {deleted}"
             except ValueError as exc:
+                message = str(exc)
+        elif key == ord("x"):
+            path = curses_prompt(screen, "Export groups to", "groups.json")
+            try:
+                exported = database.export_groups(path)
+                model.groups = database.group_names()
+                message = f"Exported groups to {exported}"
+            except (OSError, ValueError) as exc:
+                message = str(exc)
+        elif key == ord("m"):
+            path = curses_prompt(screen, "Import groups from", "groups.json")
+            try:
+                count = database.import_groups(path)
+                model.groups = database.group_names()
+                message = f"Imported {count} groups"
+            except (OSError, ValueError) as exc:
                 message = str(exc)
         elif key == ord("g"):
             name = curses_prompt(screen, "Group to inspect", model.groups[0] if model.groups else "")
@@ -355,12 +387,15 @@ def curses_prompt(screen: curses.window, label: str, initial: str = "") -> str:
     prompt_row = height - 2
     screen.move(prompt_row, 0)
     screen.clrtoeol()
-    screen.addstr(prompt_row, 0, f"{label}: {initial}"[: width - 1])
-    screen.move(prompt_row, min(width - 1, len(label) + 2 + len(initial)))
+    prompt = f"{label}: {initial}"
+    screen.addstr(prompt_row, 0, prompt[: max(0, width - 1)])
+    input_column = min(max(0, width - 2), len(label) + 2)
+    screen.move(prompt_row, input_column)
     curses.echo()
     curses.curs_set(1)
     try:
-        encoded = screen.getstr(prompt_row, min(width - 1, len(label) + 2), width - len(label) - 4)
+        max_length = max(1, width - input_column - 1)
+        encoded = screen.getstr(prompt_row, input_column, max_length)
         entered = encoded.decode("utf-8").strip()
         return entered or initial
     except (UnicodeDecodeError, curses.error):
@@ -388,6 +423,7 @@ FILTER_FIELDS = {
     "cardholder": "cardholder",
     "group": "group",
     "owner": "owner",
+    "cardowner": "owner",
     "status": "status",
 }
 
@@ -403,7 +439,10 @@ def build_transaction_filter(
             continue
         if field not in FILTER_FIELDS:
             raise ValueError(f"Unknown filter field {field!r}; choose one of: {', '.join(FILTER_FIELDS)}")
-        criteria[field] = str(getattr(transaction, FILTER_FIELDS[field]) or "").strip()
+        value = str(getattr(transaction, FILTER_FIELDS[field]) or "").strip()
+        if not value:
+            raise ValueError(f"Cannot filter on {field!r}: the selected transaction has no value")
+        criteria[field] = value
     if not criteria:
         raise ValueError("Select at least one filter field")
     return criteria
@@ -418,6 +457,8 @@ def transaction_filter_matches(
         raise ValueError("Filter match must be 'exact' or 'contains'")
     for field, expected in criteria.items():
         actual = str(getattr(transaction, FILTER_FIELDS[field]) or "").strip()
+        if not actual or not expected:
+            return False
         if match_mode == "exact":
             if actual.casefold() != expected.casefold():
                 return False
@@ -505,6 +546,36 @@ def transaction_detail(
     screen.getch()
 
 
+def assign_group_interactively(
+    screen: curses.window,
+    database: CollectorDatabase,
+    model: LearningModel,
+    initial: str,
+) -> str | None:
+    entered = curses_prompt(screen, "Group", initial).strip()
+    if not entered:
+        return ""
+    existing = next(
+        (group for group in database.group_names() if group.casefold() == entered.casefold()),
+        None,
+    )
+    if existing is not None:
+        return existing
+    confirmation = curses_prompt(
+        screen,
+        f"Create group {entered!r}? Type yes",
+    ).casefold()
+    if confirmation != "yes":
+        return None
+    parent = curses_prompt(screen, "Parent group (blank for root)").strip()
+    database.save_group(entered, parent)
+    model.groups = database.group_names()
+    return next(
+        (group for group in model.groups if group.casefold() == entered.casefold()),
+        entered,
+    )
+
+
 def classify_screen(
     screen: curses.window,
     transactions: list[Transaction],
@@ -554,7 +625,12 @@ def classify_screen(
             group = f" [{transaction.group}]" if transaction.group else ""
             suggested = " *AI" if transaction.suggestion and not transaction.manually_classified else ""
             value = f"{mark} {transaction.date.isoformat()} {transaction.amount_sek:>10.2f} {transaction.description}{group}{suggested}"
-            attributes = curses.A_REVERSE if index == selected else curses.A_NORMAL
+            if index == selected:
+                attributes = curses.A_REVERSE
+            elif not transaction.included:
+                attributes = curses.A_DIM
+            else:
+                attributes = curses.A_NORMAL
             screen.addstr(row, 0, value[: width - 1], attributes)
 
         current = transactions[selected]
@@ -648,12 +724,18 @@ def classify_screen(
             current.learn_pending = True
             dirty = True
         elif key == ord("g"):
-            group_hint = ", ".join(model.groups) or "new group"
-            current.group = curses_prompt(screen, f"Group ({group_hint})", current.group)
-            current.included = True
-            current.manually_classified = True
-            current.learn_pending = True
-            dirty = True
+            try:
+                group = assign_group_interactively(screen, database, model, current.group)
+                if group is None:
+                    last_classification = "Group creation cancelled"
+                    continue
+                current.group = group
+                current.included = True
+                current.manually_classified = True
+                current.learn_pending = True
+                dirty = True
+            except ValueError as exc:
+                last_classification = str(exc)
         elif key == ord("c"):
             current.comment = curses_prompt(screen, "Comment", current.comment)
             dirty = True
@@ -887,6 +969,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     learn_parser.add_argument("--log", choices=LOG_LEVELS, default=argparse.SUPPRESS, help="logging level")
     learn_parser.set_defaults(handler=learn_command)
+
+    groups_parser = subparsers.add_parser("groups", help="import or export the group hierarchy")
+    group_actions = groups_parser.add_subparsers(dest="groups_action", required=True)
+    groups_export = group_actions.add_parser("export", help="export groups to versioned JSON")
+    groups_export.add_argument("file", type=Path, help="destination JSON file")
+    groups_export.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
+    groups_export.add_argument("--database", default=None)
+    groups_export.add_argument("--log", choices=LOG_LEVELS, default=argparse.SUPPRESS)
+    groups_export.set_defaults(handler=groups_export_command)
+    groups_import = group_actions.add_parser("import", help="import/upsert groups from versioned JSON")
+    groups_import.add_argument("file", type=Path, help="source JSON file")
+    groups_import.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
+    groups_import.add_argument("--database", default=None)
+    groups_import.add_argument("--log", choices=LOG_LEVELS, default=argparse.SUPPRESS)
+    groups_import.set_defaults(handler=groups_import_command)
     return parser
 
 
