@@ -1,0 +1,2 @@
+[console_scripts]
+expense-collector = expense_collector.cli:main

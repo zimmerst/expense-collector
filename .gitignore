@@ -1,0 +1,14 @@
+# Sensitive and proprietary statement examples must never be committed.
+**/examples/
+
+# Python
+__pycache__/
+*.py[cod]
+.coverage
+.coverage.*
+.pytest_cache/
+.venv/
+
+# Local application data
+.expenses/
+*.db

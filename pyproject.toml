@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "expense-collector"
+version = "0.1.0"
+description = "Classify and consolidate AMEX, Mastercard, and Visa expense statements."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "openpyxl>=3.1,<4",
+    "scikit-learn>=1.5,<2",
+    "SQLAlchemy>=2,<3",
+    "tqdm>=4.66,<5",
+]
+
+[project.optional-dependencies]
+postgresql = ["psycopg[binary]>=3.2,<4"]
+mysql = ["PyMySQL>=1.1,<2"]
+
+[project.scripts]
+expense-collector = "expense_collector.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["expense_collector*"]
