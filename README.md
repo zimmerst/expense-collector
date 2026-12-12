@@ -69,6 +69,7 @@ The interactive menu supports:
 
 - `i`: import another file and identify it as AMEX, MC, or VISA; path prompts support Tab completion for `~/`, directories, and files
 - `c`: classify transactions using arrow keys and Page Up/Page Down
+- `a`: open analysis for the current in-memory scope, with source, group/subgroup, and source+group totals; press `e` to include/exclude records
 - `s`: save all current in-memory transaction changes to the active run
 - `l`: list persisted runs
 - `r`: load a previous run by number or ID prefix and reopen it in the classifier

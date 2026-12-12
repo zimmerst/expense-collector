@@ -28,6 +28,8 @@ from expense_collector.cli import (
     parse_import_spec,
     run_command,
     learn_command,
+    analysis_lines,
+    analysis_screen,
     assign_group_interactively,
     groups_export_command,
     groups_import_command,
@@ -899,6 +901,46 @@ class FakeScreen:
 
     def getstr(self, row: int, column: int, width: int) -> bytes:
         return self.prompts.pop(0) if self.prompts else b"new group"
+
+
+class AnalysisTests(unittest.TestCase):
+    def test_analysis_lines_include_source_group_and_parent_subtotals(self) -> None:
+        groups = [
+            {"id": 1, "name": "Mat & Dryck", "parent_id": None, "depth": 0, "sort_order": 0},
+            {"id": 2, "name": "Livsmedel", "parent_id": 1, "depth": 1, "sort_order": 0},
+        ]
+        transactions = [
+            Transaction(date(2025, 1, 1), "COOP", Decimal("10"), "VISA", group="Livsmedel"),
+            Transaction(date(2025, 1, 2), "ICA", Decimal("20"), "AMEX", group="Livsmedel", included=False),
+            Transaction(date(2025, 1, 3), "UNKNOWN", Decimal("5"), "VISA"),
+        ]
+        included = analysis_lines(transactions, groups, False)
+        combined = analysis_lines(transactions, groups, True)
+
+        included_text = "\n".join(included)
+        combined_text = "\n".join(combined)
+        self.assertIn("TOTAL  rows=2", included_text)
+        self.assertIn("Excluded hidden: 1", included_text)
+        self.assertIn("AMEX", combined_text)
+        self.assertIn("TOTAL  rows=3", combined_text)
+        self.assertIn("Mat & Dryck", combined_text)
+        self.assertIn("subtotal=2", combined_text)
+        self.assertIn("Ungruppiert", combined_text)
+        self.assertIn("amount=          35 SEK", combined_text)
+
+    def test_analysis_screen_toggles_excluded_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = CollectorDatabase(Path(temporary_directory) / "db")
+            transactions = [
+                Transaction(date(2025, 1, 1), "Included", Decimal("10"), "VISA"),
+                Transaction(date(2025, 1, 2), "Excluded", Decimal("20"), "VISA", included=False),
+            ]
+            screen = FakeScreen([ord("e"), ord("q")])
+            with patch("expense_collector.cli.curses.curs_set"):
+                analysis_screen(screen, transactions, database)
+            rendered = "\n".join(str(item[2]) for item in screen.rendered if len(item) >= 3)
+            self.assertIn("included only", rendered)
+            self.assertIn("included + excluded", rendered)
 
 
 class ClassificationScreenTests(unittest.TestCase):

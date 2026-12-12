@@ -3,10 +3,12 @@ from __future__ import annotations
 import hashlib
 import re
 import unicodedata
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from typing import Iterable
 
 SOURCES = ("AMEX", "MC", "VISA")
 EXPORT_COLUMNS = (
@@ -25,6 +27,35 @@ DEFAULT_STATE_PATH = Path.home() / ".expense-collector" / "model.json"
 
 class ImportErrorDetail(ValueError):
     pass
+
+
+@dataclass
+class AnalysisTotal:
+    count: int = 0
+    included_count: int = 0
+    excluded_count: int = 0
+    amount: Decimal = Decimal("0")
+    included_amount: Decimal = Decimal("0")
+    excluded_amount: Decimal = Decimal("0")
+
+    def add(self, transaction: "Transaction") -> None:
+        self.count += 1
+        self.amount += transaction.amount_sek
+        if transaction.included:
+            self.included_count += 1
+            self.included_amount += transaction.amount_sek
+        else:
+            self.excluded_count += 1
+            self.excluded_amount += transaction.amount_sek
+
+
+@dataclass
+class TransactionAnalysis:
+    overall: AnalysisTotal
+    by_source: dict[str, AnalysisTotal]
+    by_group: dict[str, AnalysisTotal]
+    by_source_group: dict[tuple[str, str], AnalysisTotal]
+    group_rollups: dict[str, AnalysisTotal]
 
 
 @dataclass
@@ -71,6 +102,50 @@ class Transaction:
             "Owner": self.owner,
             "Status": self.status,
         }
+
+
+def analyze_transactions(
+    transactions: Iterable[Transaction],
+    groups: Iterable[dict[str, object]] = (),
+) -> TransactionAnalysis:
+    group_rows = list(groups)
+    group_by_id = {int(group["id"]): group for group in group_rows if group.get("id") is not None}
+    ancestors: dict[str, list[str]] = {}
+    for group in group_rows:
+        name = str(group["name"])
+        path = [name]
+        parent_id = group.get("parent_id")
+        seen: set[int] = set()
+        while parent_id is not None and int(parent_id) not in seen:
+            seen.add(int(parent_id))
+            parent = group_by_id.get(int(parent_id))
+            if parent is None:
+                break
+            path.insert(0, str(parent["name"]))
+            parent_id = parent.get("parent_id")
+        ancestors[name.casefold()] = path
+
+    overall = AnalysisTotal()
+    by_source: defaultdict[str, AnalysisTotal] = defaultdict(AnalysisTotal)
+    by_group: defaultdict[str, AnalysisTotal] = defaultdict(AnalysisTotal)
+    by_source_group: defaultdict[tuple[str, str], AnalysisTotal] = defaultdict(AnalysisTotal)
+    group_rollups: defaultdict[str, AnalysisTotal] = defaultdict(AnalysisTotal)
+    for transaction in transactions:
+        group_name = transaction.group or "Ungruppiert"
+        overall.add(transaction)
+        by_source[transaction.source].add(transaction)
+        by_group[group_name].add(transaction)
+        by_source_group[(transaction.source, group_name)].add(transaction)
+        path = ancestors.get(group_name.casefold(), [group_name])
+        for ancestor in path:
+            group_rollups[ancestor].add(transaction)
+    return TransactionAnalysis(
+        overall=overall,
+        by_source=dict(sorted(by_source.items(), key=lambda item: item[0].casefold())),
+        by_group=dict(sorted(by_group.items(), key=lambda item: item[0].casefold())),
+        by_source_group=dict(sorted(by_source_group.items(), key=lambda item: (item[0][0], item[0][1]))),
+        group_rollups=dict(group_rollups),
+    )
 
 
 def normalize_text(value: object) -> str:

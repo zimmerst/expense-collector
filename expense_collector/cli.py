@@ -18,7 +18,7 @@ from .config import DEFAULT_CONFIG_PATH, DEFAULT_DATABASE_PATH, CollectorConfig
 from .database import CollectorDatabase, RunRecord
 from .export import export_transactions
 from .imports import ExchangeRateService, deduplicate, import_learning_rows, import_transactions
-from .models import SOURCES, ImportErrorDetail, Transaction
+from .models import SOURCES, ImportErrorDetail, Transaction, analyze_transactions, format_decimal
 
 LOGGER = logging.getLogger(__name__)
 LOG_LEVELS = ("DEBUG", "INFO", "WARN")
@@ -747,6 +747,107 @@ def classify_screen(
             dirty = True
 
 
+def analysis_lines(
+    transactions: list[Transaction],
+    groups: list[dict[str, object]],
+    include_excluded: bool,
+) -> list[str]:
+    scope = transactions if include_excluded else [item for item in transactions if item.included]
+    analysis = analyze_transactions(scope, groups)
+    excluded_total = sum(1 for item in transactions if not item.included)
+    lines = [
+        f"TOTAL  rows={analysis.overall.count:<4} amount={format_decimal(analysis.overall.amount):>12} SEK"
+    ]
+    if not include_excluded:
+        lines.append(f"Excluded hidden: {excluded_total}")
+    lines.append("")
+    lines.append("BY SOURCE")
+    for source, total in analysis.by_source.items():
+        lines.append(
+            f"  {source:<12} rows={total.count:<4} amount={format_decimal(total.amount):>12} SEK"
+        )
+    lines.append("")
+    lines.append("BY GROUP / SUBGROUP")
+    group_by_name = {str(group["name"]).casefold(): group for group in groups}
+    group_order = {str(group["name"]).casefold(): index for index, group in enumerate(groups)}
+    present_groups = set(analysis.by_group)
+    for group in groups:
+        name = str(group["name"])
+        if name not in present_groups and name not in analysis.group_rollups:
+            continue
+        direct = analysis.by_group.get(name)
+        rollup = analysis.group_rollups.get(name)
+        total = direct or rollup
+        if total is None:
+            continue
+        prefix = "  " * (int(group.get("depth", 0)) + 1)
+        marker = "+" if group.get("parent_id") is None else "-"
+        own = direct.count if direct else 0
+        rolled = rollup.count if rollup else own
+        amount = rollup.amount if rollup else total.amount
+        lines.append(
+            f"{prefix}{marker} {name:<28} own={own:<4} subtotal={rolled:<4} "
+            f"amount={format_decimal(amount):>12} SEK"
+        )
+    ungrouped = analysis.by_group.get("Ungruppiert")
+    if ungrouped:
+        lines.append(
+            f"  - {'Ungruppiert':<28} own={ungrouped.count:<4} subtotal={ungrouped.count:<4} "
+            f"amount={format_decimal(ungrouped.amount):>12} SEK"
+        )
+    lines.append("")
+    lines.append("BY SOURCE + GROUP")
+    for (source, group), total in analysis.by_source_group.items():
+        lines.append(
+            f"  {source:<10} {group:<25} rows={total.count:<4} "
+            f"amount={format_decimal(total.amount):>12} SEK"
+        )
+    return lines
+
+
+def analysis_screen(
+    screen: curses.window,
+    transactions: list[Transaction],
+    database: CollectorDatabase,
+) -> None:
+    include_excluded = False
+    offset = 0
+    groups = database.list_groups()
+    curses.curs_set(0)
+    screen.keypad(True)
+    while True:
+        height, width = screen.getmaxyx()
+        lines = analysis_lines(transactions, groups, include_excluded)
+        screen.clear()
+        scope = "included + excluded" if include_excluded else "included only"
+        screen.addstr(0, 0, f" Transaction analysis ({scope}) "[: width - 1], curses.A_REVERSE)
+        visible_height = max(1, height - 3)
+        offset = min(offset, max(0, len(lines) - visible_height))
+        for row, line in enumerate(lines[offset : offset + visible_height], start=1):
+            screen.addstr(row, 0, line[: max(0, width - 1)])
+        screen.addstr(
+            height - 1,
+            0,
+            "up/down page up/down scroll | e show/hide excluded | q return"[: max(0, width - 1)],
+            curses.A_DIM,
+        )
+        screen.refresh()
+        key = screen.getch()
+        if key in (ord("q"), 27):
+            return
+        if key == curses.KEY_UP:
+            offset = max(0, offset - 1)
+        elif key == curses.KEY_DOWN:
+            offset = min(max(0, len(lines) - visible_height), offset + 1)
+        elif key == curses.KEY_PPAGE:
+            offset = max(0, offset - visible_height)
+        elif key == curses.KEY_NPAGE:
+            offset = min(max(0, len(lines) - visible_height), offset + visible_height)
+        elif key == ord("e"):
+            include_excluded = not include_excluded
+            offset = 0
+
+
 def export_interactive(transactions: list[Transaction], config: CollectorConfig) -> Path:
     default_path = f"artifacts/{date.today():%Y-%m}/expenses_{date.today():%Y-%m-%d}.xlsx"
     path = prompt_text("Export path (.csv/.xlsx)", default_path, complete_paths=True)
@@ -779,7 +880,7 @@ def run_command(args: argparse.Namespace) -> int:
         print("\nExpense Collector")
         print(f"Run: {run.label} | Transactions in memory: {len(transactions)}")
         print(f"Database: {database.display_target}")
-        print("[i] import  [c] classify  [s] save  [l] list  [r] load  [e] export  [t] settings  [q] quit")
+        print("[i] import  [c] classify  [a] analysis  [s] save  [l] list  [r] load  [e] export  [t] settings  [q] quit")
         choice = input("> ").strip().casefold()
         try:
             if choice == "i":
@@ -811,6 +912,11 @@ def run_command(args: argparse.Namespace) -> int:
                     elif outcome == "discarded":
                         transactions[:] = database.load_transactions(run_id)
                         dirty = False
+            elif choice in ("a", "analysis"):
+                if not transactions:
+                    print("Import or load transactions before opening analysis.")
+                    continue
+                curses.wrapper(analysis_screen, transactions, database)
             elif choice in ("s", "save"):
                 saved = save_current_run(
                     database,
@@ -877,7 +983,7 @@ def run_command(args: argparse.Namespace) -> int:
                 print(f"Session ended; saved data remains in {database.display_target}.")
                 return 0
             else:
-                print("Choose i, c, s, l, r, e, t, or q.")
+                print("Choose i, c, a, s, l, r, e, t, or q.")
         except (ImportErrorDetail, OSError, ValueError) as exc:
             LOGGER.warning("%s", exc)
             print(f"Error: {exc}", file=sys.stderr)
