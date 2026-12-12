@@ -14,6 +14,8 @@ from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
 
+from openpyxl import Workbook
+
 from expense_collector.classification import LearningModel
 from expense_collector.cli import (
     batch_command,
@@ -722,6 +724,12 @@ class InitializationAndCliTests(unittest.TestCase):
             config_path = root / "config.json"
             database_path = root / "db"
             output = root / "output.csv"
+            statement = root / "visa.xlsx"
+            workbook = Workbook()
+            sheet = workbook.active
+            sheet.append(["TransactionDate", "Text", "Type", "Currency Amount", "Currency Rate", "Currency", "Amount"])
+            sheet.append(["2024-02-06", "PAYPAL *NOSY", "Köp", -897.83, 1, "SEK", -897.83])
+            workbook.save(statement)
             CollectorConfig(
                 database=DatabaseSettings(path=database_path),
                 export_columns=("Datum", "Källa"),
@@ -730,14 +738,14 @@ class InitializationAndCliTests(unittest.TestCase):
             args = argparse.Namespace(
                 config=config_path,
                 database=None,
-                input=[("VISA", "examples/visa.xlsx")],
+                input=[("VISA", str(statement))],
                 offline=True,
                 output=str(output),
             )
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(batch_command(args), 0)
             database = CollectorDatabase(database_path)
-            self.assertEqual(database.list_runs()[0].transaction_count, 37)
+            self.assertEqual(database.list_runs()[0].transaction_count, 1)
             self.assertTrue(output.exists())
 
     def test_initialize_refuses_force_without_confirmation(self) -> None:

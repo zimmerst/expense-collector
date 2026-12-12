@@ -9,7 +9,7 @@ from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
-from openpyxl import load_workbook
+from openpyxl import Workbook, load_workbook
 
 from expense_collector import (
     ExchangeRateService,
@@ -20,38 +20,71 @@ from expense_collector import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-EXAMPLES = ROOT / "examples"
+
+
+def write_workbook(path: Path, rows: list[list[object]]) -> Path:
+    workbook = Workbook()
+    sheet = workbook.active
+    for row in rows:
+        sheet.append(row)
+    workbook.save(path)
+    return path
 
 
 class ProviderImportTests(unittest.TestCase):
-    def test_amex_sample_imports_real_transactions_and_omits_payments(self) -> None:
-        transactions = import_transactions(EXAMPLES / "amex.xlsx", "AMEX")
+    def test_amex_import_omits_payments_and_preserves_reference(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = write_workbook(
+                Path(temporary_directory) / "amex.xlsx",
+                [
+                    ["Transaktionsspecifikationer"],
+                    ["Datum", "Beskrivning", "Kortmedlem", "Konto #", "Belopp", "Utökade specifikationer", "Referens"],
+                    ["04/24/2026", "BISTROTEKET STOCKHOLM", "TEST USER", "-42001", 298.0, "", "REF-1"],
+                    ["04/23/2026", "BETALNING MOTTAGEN, TACK", "TEST USER", "-42001", -1000.0, "", "REF-2"],
+                ],
+            )
+            transactions = import_transactions(path, "AMEX")
 
-        self.assertGreater(len(transactions), 400)
-        self.assertTrue(all(transaction.source == "AMEX" for transaction in transactions))
-        self.assertTrue(all(transaction.date.year >= 2025 for transaction in transactions))
-        self.assertFalse(any("BETALNING MOTTAGEN" in transaction.description for transaction in transactions))
-        purchase = next(item for item in transactions if item.description.startswith("BISTROTEKET"))
-        self.assertEqual(purchase.amount_sek, Decimal("298.00"))
-        self.assertEqual(purchase.original_currency, "SEK")
+        self.assertEqual(len(transactions), 1)
+        self.assertEqual(transactions[0].description, "BISTROTEKET STOCKHOLM")
+        self.assertEqual(transactions[0].amount_sek, Decimal("298.00"))
+        self.assertEqual(transactions[0].reference, "REF-1")
+        self.assertEqual(transactions[0].original_currency, "SEK")
 
-    def test_mastercard_sample_imports_repeated_sections_and_omits_inbetalningar(self) -> None:
-        transactions = import_transactions(EXAMPLES / "mastercard.xlsx", "MC")
+    def test_mastercard_import_handles_repeated_headers_and_omits_inbetalningar(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = write_workbook(
+                Path(temporary_directory) / "mastercard.xlsx",
+                [
+                    ["Datum", "Bokfört", "Specifikation", "Ort", "Valuta", "Utl. belopp", "Belopp"],
+                    ["2025-12-30", "2025-12-30", "Inbetalning", "", "SEK", 0, -39794.61],
+                    ["2025-12-31", "2025-12-31", "SWAPPIE", "STOCKHOLM", "SEK", 0, 89.0],
+                    ["Köp/uttag"],
+                    ["Datum", "Bokfört", "Specifikation", "Ort", "Valuta", "Utl. belopp", "Belopp"],
+                    ["2026-01-02", "2026-01-03", "COOP BONDEGATAN", "STOCKHOLM", "SEK", 0, 42.5],
+                ],
+            )
+            transactions = import_transactions(path, "MC")
 
-        self.assertGreater(len(transactions), 100)
-        self.assertTrue(all("inbetalning" != transaction.description.casefold() for transaction in transactions))
-        swappie = next(item for item in transactions if item.description == "SWAPPIE")
-        self.assertEqual(swappie.amount_sek, Decimal("89.00"))
+        self.assertEqual(len(transactions), 2)
+        self.assertFalse(any(transaction.description == "Inbetalning" for transaction in transactions))
+        self.assertEqual({transaction.amount_sek for transaction in transactions}, {Decimal("89.00"), Decimal("42.50")})
 
-    def test_visa_sample_normalizes_purchases_to_positive_sek_and_omits_payments(self) -> None:
-        transactions = import_transactions(EXAMPLES / "visa.xlsx", "VISA")
+    def test_visa_import_normalizes_purchases_and_omits_payments(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = write_workbook(
+                Path(temporary_directory) / "visa.xlsx",
+                [
+                    ["TransactionDate", "Text", "Type", "Currency Amount", "Currency Rate", "Currency", "Amount"],
+                    ["2024-02-06", "PAYPAL *NOSY", "Köp", -897.83, 1, "SEK", -897.83],
+                    ["2024-02-28", "From Test User", "Betalning", 2067.21, 1, "SEK", 2067.21],
+                ],
+            )
+            transactions = import_transactions(path, "VISA")
 
-        self.assertEqual(len(transactions), 37)
-        self.assertFalse(any(transaction.description == "From Stephan Zimmer" for transaction in transactions))
-        purchase = next(item for item in transactions if item.description.startswith("PAYPAL *NOSY"))
-        self.assertEqual(purchase.amount_sek, Decimal("897.83"))
-        self.assertEqual(purchase.original_currency, "SEK")
-        self.assertTrue(all(transaction.amount_sek > 0 for transaction in transactions))
+        self.assertEqual(len(transactions), 1)
+        self.assertEqual(transactions[0].amount_sek, Decimal("897.83"))
+        self.assertEqual(transactions[0].original_currency, "SEK")
 
     def test_csv_import_ignores_currency_exchange_rows(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -177,8 +210,15 @@ class ExportTests(unittest.TestCase):
 
 
 class CliTests(unittest.TestCase):
-    def test_batch_cli_imports_and_exports_real_sample(self) -> None:
+    def test_batch_cli_imports_and_exports_generated_workbook(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
+            statement = write_workbook(
+                Path(temporary_directory) / "visa.xlsx",
+                [
+                    ["TransactionDate", "Text", "Type", "Currency Amount", "Currency Rate", "Currency", "Amount"],
+                    ["2024-02-06", "PAYPAL *NOSY", "Köp", -897.83, 1, "SEK", -897.83],
+                ],
+            )
             output = Path(temporary_directory) / "expenses.csv"
             database = Path(temporary_directory) / "expenses.db"
             config = Path(temporary_directory) / "config.json"
@@ -188,7 +228,7 @@ class CliTests(unittest.TestCase):
                     str(ROOT / "expense-collector-cli.py"),
                     "batch",
                     "--input",
-                    f"VISA={EXAMPLES / 'visa.xlsx'}",
+                    f"VISA={statement}",
                     "--output",
                     str(output),
                     "--config",
@@ -205,7 +245,7 @@ class CliTests(unittest.TestCase):
 
             self.assertEqual(completed.returncode, 0, completed.stderr)
             self.assertTrue(output.is_file())
-            self.assertIn("37 transactions from visa.xlsx", completed.stdout)
+            self.assertIn("1 transactions from visa.xlsx", completed.stdout)
 
 
 if __name__ == "__main__":
