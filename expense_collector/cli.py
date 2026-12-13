@@ -634,7 +634,7 @@ def classify_screen(
             screen.addstr(row, 0, value[: width - 1], attributes)
 
         current = transactions[selected]
-        help_line = "a classify all | f filter from row | o sort | i include | x exclude | g group | c comment | Enter review"
+        help_line = "a classify all | f filter | o sort | i include | x exclude | g group | d description | c comment | Enter review"
         detail = (
             f"Source: {current.source} | Valuta: {current.original_currency} | "
             f"Split: {'ja' if current.split else 'nej'} | Owner: {current.owner or '-'}"
@@ -736,6 +736,13 @@ def classify_screen(
                 dirty = True
             except ValueError as exc:
                 last_classification = str(exc)
+        elif key == ord("d"):
+            description = curses_prompt(screen, "Description", current.description).strip()
+            if not description:
+                last_classification = "Description cannot be empty"
+                continue
+            current.description = description
+            dirty = True
         elif key == ord("c"):
             current.comment = curses_prompt(screen, "Comment", current.comment)
             dirty = True

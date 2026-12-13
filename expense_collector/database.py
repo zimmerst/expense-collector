@@ -223,6 +223,8 @@ class CollectorDatabase:
             )
             for transaction in tqdm(items, disable=None, desc="Saving transactions", unit="row"):
                 class_id = self._class_id(connection, transaction.group, timestamp)
+                fingerprint = transaction.fingerprint()
+                transaction.persisted_fingerprint = fingerprint
                 exists = connection.execute(
                     select(self.transactions.c.id).where(
                         self.transactions.c.run_id == run_id,
@@ -233,7 +235,7 @@ class CollectorDatabase:
                     connection.execute(
                         insert(self.transactions).values(
                             run_id=run_id,
-                            fingerprint=transaction.fingerprint(),
+                            fingerprint=fingerprint,
                             transaction_date=transaction.date,
                             description=transaction.description,
                             amount_sek=format_decimal(transaction.amount_sek),
@@ -271,13 +273,17 @@ class CollectorDatabase:
                 raise ValueError(f"Unknown run {run_id}")
             for transaction in tqdm(items, disable=None, desc="Saving run", unit="row"):
                 class_id = self._class_id(connection, transaction.group, timestamp)
+                old_fingerprint = transaction.persisted_fingerprint or transaction.fingerprint()
+                new_fingerprint = transaction.fingerprint()
                 result = connection.execute(
                     update(self.transactions)
                     .where(
                         self.transactions.c.run_id == run_id,
-                        self.transactions.c.fingerprint == transaction.fingerprint(),
+                        self.transactions.c.fingerprint == old_fingerprint,
                     )
                     .values(
+                        fingerprint=new_fingerprint,
+                        description=transaction.description,
                         included=transaction.included,
                         class_id=class_id,
                         comment=transaction.comment,
@@ -290,8 +296,9 @@ class CollectorDatabase:
                 )
                 if result.rowcount == 0:
                     raise ValueError(
-                        f"Transaction {transaction.fingerprint()} is not stored in run {run_id}"
+                        f"Transaction {old_fingerprint} is not stored in run {run_id}"
                     )
+                transaction.persisted_fingerprint = new_fingerprint
             self._refresh_run_summary(connection, run_id)
         return len(items)
 
@@ -421,6 +428,7 @@ class CollectorDatabase:
                 owner=row["owner"],
                 status=row["status"],
                 manually_classified=bool(row["manually_classified"]),
+                persisted_fingerprint=row["fingerprint"],
             )
             for row in rows
         ]

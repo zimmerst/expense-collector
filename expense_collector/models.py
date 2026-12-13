@@ -77,6 +77,7 @@ class Transaction:
     suggestion: str = ""
     manually_classified: bool = False
     learn_pending: bool = False
+    persisted_fingerprint: str = ""
 
     def fingerprint(self) -> str:
         raw = "|".join(

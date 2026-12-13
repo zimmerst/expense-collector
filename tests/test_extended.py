@@ -1166,6 +1166,62 @@ class ClassificationScreenTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Filter match"):
             apply_transaction_filter(transactions, broad, "invalid", True)
 
+    def test_description_and_comment_edits_persist_on_save(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = CollectorDatabase(Path(temporary_directory) / "db")
+            run_id = database.start_run()
+            transaction = Transaction(date(2025, 1, 1), "Original", Decimal("10"), "VISA")
+            database.save_import(run_id, "VISA", "statement.csv", [transaction])
+            screen = FakeScreen([ord("d"), ord("c"), ord("q")], [b"Edited description", b"Review note"])
+            with patch("expense_collector.cli.curses.curs_set"), patch(
+                "expense_collector.cli.curses.echo"
+            ), patch("expense_collector.cli.curses.noecho"):
+                dirty = classify_screen(
+                    screen,
+                    [transaction],
+                    LearningModel(),
+                    database,
+                    run_id,
+                    CollectorConfig(),
+                    Path(temporary_directory) / "config.json",
+                )
+            self.assertTrue(dirty)
+            before = database.load_transactions(run_id)[0]
+            self.assertEqual(before.description, "Original")
+            self.assertEqual(before.comment, "")
+            save_current_run(
+                database,
+                run_id,
+                [transaction],
+                LearningModel(),
+                CollectorConfig(),
+                Path(temporary_directory) / "config.json",
+            )
+            after = database.load_transactions(run_id)[0]
+            self.assertEqual(after.description, "Edited description")
+            self.assertEqual(after.comment, "Review note")
+
+    def test_empty_description_edit_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = CollectorDatabase(Path(temporary_directory) / "db")
+            run_id = database.start_run()
+            transaction = Transaction(date(2025, 1, 1), "Original", Decimal("10"), "VISA")
+            database.save_import(run_id, "VISA", "statement.csv", [transaction])
+            screen = FakeScreen([ord("d"), ord("q")], [b""])
+            with patch("expense_collector.cli.curses.curs_set"), patch(
+                "expense_collector.cli.curses.echo"
+            ), patch("expense_collector.cli.curses.noecho"):
+                classify_screen(
+                    screen,
+                    [transaction],
+                    LearningModel(),
+                    database,
+                    run_id,
+                    CollectorConfig(),
+                    Path(temporary_directory) / "config.json",
+                )
+            self.assertEqual(transaction.description, "Original")
+
     def test_classification_keys_are_persisted_only_after_save(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             database = CollectorDatabase(Path(temporary_directory) / "db")

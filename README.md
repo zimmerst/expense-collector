@@ -86,6 +86,7 @@ Classification controls:
 - `i`: include a transaction
 - `x`: exclude a transaction
 - `g`: assign a group/class; unknown names prompt for confirmation and an optional parent group
+- `d`: edit the transaction description
 - `c`: edit the comment
 - `s`: toggle `split`
 - `p`: edit `Owner`
